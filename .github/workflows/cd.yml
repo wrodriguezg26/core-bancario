@@ -1,0 +1,183 @@
+# =====================================================================
+#  CD por ramas:
+#    develop  ->  entorno "dev"   (automático)
+#    main     ->  entorno "prod"  (requiere aprobación manual en GitHub)
+#  Entrada a Azure por OIDC: no hay contraseñas de Azure guardadas en GitHub.
+#  "Construir una vez, promover": la etiqueta de la imagen es el hash del ÁRBOL
+#  de git; si main recibe exactamente el código probado en develop, se reutilizan
+#  las mismas imágenes en vez de reconstruirlas.
+# =====================================================================
+name: CD
+
+on:
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Rollback: etiqueta ya publicada a desplegar (vacío = construir el commit actual)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-${{ github.ref_name }}
+  cancel-in-progress: false # nunca cortar un despliegue a la mitad
+
+env:
+  AZURE_RG: ${{ vars.AZURE_RG }}
+  PREFIJO: ${{ vars.PREFIJO }}
+  ACR_NAME: ${{ vars.ACR_NAME }}
+
+jobs:
+  ci:
+    if: inputs.image_tag == ''
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  contexto:
+    # Mientras no se haya corrido scripts/bootstrap-azure.sh no hay a dónde desplegar
+    if: vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    outputs:
+      entorno: ${{ steps.c.outputs.entorno }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        env:
+          RAMA: ${{ github.ref_name }}
+          TAG_MANUAL: ${{ inputs.image_tag }}
+        run: |
+          case "$RAMA" in
+            develop) echo "entorno=dev"  >> "$GITHUB_OUTPUT" ;;
+            main)    echo "entorno=prod" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Solo se despliega desde develop o main"; exit 1 ;;
+          esac
+          if [ -n "$TAG_MANUAL" ]; then
+            [[ "$TAG_MANUAL" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Etiqueta inválida"; exit 1; }
+            echo "tag=$TAG_MANUAL" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          fi
+
+  imagenes:
+    name: Imágenes a ACR
+    needs: [ci, contexto]
+    if: always() && needs.contexto.result == 'success' && (needs.ci.result == 'success' || needs.ci.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # token OIDC para entrar a Azure
+    env:
+      TAG: ${{ needs.contexto.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Construir y publicar (o promover si ya existen)
+        run: |
+          az acr login --name "$ACR_NAME"
+          REG="$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)"
+          construir () { # nombre  dockerfile  contexto
+            if az acr repository show --name "$ACR_NAME" --image "$1:$TAG" >/dev/null 2>&1; then
+              echo "✔ $1:$TAG ya existe en ACR: se promueve sin reconstruir"
+            else
+              docker buildx build "$3" -f "$2" -t "$REG/$1:$TAG" \
+                --sbom=true --provenance=mode=max --push
+            fi
+          }
+          construir core-api    api/Dockerfile          api
+          construir core-docs   docs-portal/Dockerfile  docs-portal
+          construir core-mcp    mcp/Dockerfile          mcp
+          construir core-dbinit db-init/Dockerfile      .
+
+  desplegar:
+    name: Desplegar a ${{ needs.contexto.outputs.entorno }}
+    needs: [contexto, imagenes]
+    if: always() && needs.imagenes.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: ${{ needs.contexto.outputs.entorno }} # prod espera aprobación aquí
+      url: ${{ steps.deploy.outputs.mcp_url }}
+    env:
+      ENTORNO: ${{ needs.contexto.outputs.entorno }}
+      TAG: ${{ needs.contexto.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Desplegar infraestructura de apps (Bicep)
+        id: deploy
+        run: |
+          OUT=$(az deployment group create \
+            --resource-group "$AZURE_RG" \
+            --name "apps-$ENTORNO-${GITHUB_RUN_NUMBER}" \
+            --template-file infra/apps.bicep \
+            --parameters entorno="$ENTORNO" prefijo="$PREFIJO" imageTag="$TAG" \
+            --query properties.outputs -o json)
+          echo "mcp_url=$(jq -r .mcpUrl.value <<<"$OUT")"   >> "$GITHUB_OUTPUT"
+          echo "docs_url=$(jq -r .docsUrl.value <<<"$OUT")" >> "$GITHUB_OUTPUT"
+
+      - name: Inicializar base de datos (job idempotente)
+        run: |
+          EJ=$(az containerapp job start -g "$AZURE_RG" -n "dbinit-$ENTORNO" --query name -o tsv)
+          for _ in $(seq 1 60); do
+            ESTADO=$(az containerapp job execution show -g "$AZURE_RG" -n "dbinit-$ENTORNO" \
+                       --job-execution-name "$EJ" --query properties.status -o tsv)
+            echo "db-init: $ESTADO"
+            [ "$ESTADO" = "Succeeded" ] && exit 0
+            [ "$ESTADO" = "Failed" ] && { echo "::error::Falló db-init (ver logs en Log Analytics)"; exit 1; }
+            sleep 10
+          done
+          echo "::error::db-init no terminó a tiempo"; exit 1
+
+      - name: Despertar el MCP (escala desde cero; carga el modelo)
+        env:
+          MCP_URL: ${{ steps.deploy.outputs.mcp_url }}
+        run: |
+          for _ in $(seq 1 30); do
+            curl -fsS --max-time 20 "$MCP_URL/health" && exit 0
+            sleep 10
+          done
+          echo "::error::El MCP no respondió /health"; exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Smoke tests contra Azure
+        working-directory: tests
+        env:
+          MCP_URL: ${{ steps.deploy.outputs.mcp_url }}
+        run: |
+          pip install -r requirements.txt
+          pytest -m smoke -v
+
+      - name: Resumen
+        env:
+          MCP_URL: ${{ steps.deploy.outputs.mcp_url }}
+          DOCS_URL: ${{ steps.deploy.outputs.docs_url }}
+        run: |
+          {
+            echo "### Despliegue a \`$ENTORNO\` ✅"
+            echo "| | |"; echo "|---|---|"
+            echo "| Imagen | \`$TAG\` |"
+            echo "| MCP | $MCP_URL/mcp |"
+            echo "| Portal cuatro ojos | $DOCS_URL |"
+            echo ""
+            echo "Rollback: Actions → CD → Run workflow (rama $GITHUB_REF_NAME) con image_tag de un despliegue anterior."
+          } >> "$GITHUB_STEP_SUMMARY"

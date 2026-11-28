@@ -1,0 +1,17 @@
+# Actualizaciones automáticas de dependencias. Los PR van a develop y pasan por todo el CI.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories: ["/api", "/docs-portal", "/mcp", "/tests"]
+    schedule: { interval: weekly }
+    target-branch: develop
+    groups:
+      python: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directories: ["/api", "/docs-portal", "/mcp", "/db-init"]
+    schedule: { interval: weekly }
+    target-branch: develop
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: { interval: weekly }
+    target-branch: develop

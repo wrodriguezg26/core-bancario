@@ -1,0 +1,196 @@
+# =====================================================================
+#  CI: calidad + seguridad + pruebas. Corre en cada PR hacia develop/main
+#  y lo reutiliza el CD antes de desplegar (workflow_call).
+#  Si cualquier job falla, el PR no se puede fusionar (reglas de rama).
+# =====================================================================
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------- Política de ramas
+  politica-ramas:
+    name: Política de ramas
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar origen y nombre de la rama
+        env:
+          ORIGEN: ${{ github.head_ref }}
+          DESTINO: ${{ github.base_ref }}
+        run: |
+          echo "PR: $ORIGEN -> $DESTINO"
+          if [ "$DESTINO" = "main" ]; then
+            # A producción solo llega lo que pasó por develop, o un hotfix
+            [[ "$ORIGEN" == "develop" || "$ORIGEN" == hotfix/* ]] || {
+              echo "::error::A main solo se fusiona desde develop o hotfix/*"; exit 1; }
+          else
+            [[ "$ORIGEN" =~ ^(feature|fix|hotfix|chore|docs|dependabot)/ || "$ORIGEN" == "main" ]] || {
+              echo "::error::Nombre de rama inválido. Use feature/*, fix/*, hotfix/*, chore/* o docs/*"; exit 1; }
+          fi
+
+  # ---------------------------------------------------------------- Secretos filtrados
+  secretos:
+    name: Secretos (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # revisa todo el historial, no solo el último commit
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------- Calidad de código
+  calidad:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check --output-format=github .
+
+  # ---------------------------------------------------------------- Dependencias vulnerables
+  dependencias:
+    name: Dependencias (pip-audit)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        servicio: [api, docs-portal, mcp, tests]
+        include:
+          # Excepciones aceptadas (ver SECURITY.md): fallas del MODO SERVIDOR HTTP de ChromaDB,
+          # sin versión corregida. Aquí Chroma corre embebido (PersistentClient) y no expone API.
+          - servicio: mcp
+            ignorar: >-
+              --ignore-vuln PYSEC-2026-311 --ignore-vuln PYSEC-2026-3813
+              --ignore-vuln PYSEC-2026-3814 --ignore-vuln PYSEC-2026-3815
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: Auditar ${{ matrix.servicio }}
+        env:
+          SERVICIO: ${{ matrix.servicio }}
+          IGNORAR: ${{ matrix.ignorar }}
+        # shellcheck disable=SC2086
+        run: pip-audit -r "$SERVICIO/requirements.txt" --progress-spinner off $IGNORAR
+
+  revision-dependencias:
+    name: Revisión de dependencias del PR
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  # ---------------------------------------------------------------- Infraestructura como código
+  iac:
+    name: IaC (bicep + trivy config)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar Bicep
+        run: |
+          az bicep install
+          az bicep build --file infra/platform.bicep --stdout > /dev/null
+          az bicep build --file infra/apps.bicep --stdout > /dev/null
+      - name: Escanear Dockerfiles, compose y Bicep
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  # ---------------------------------------------------------------- Build + pruebas de integración + escaneo de imágenes
+  pruebas:
+    name: Build, pruebas e imágenes
+    runs-on: ubuntu-latest
+    needs: [calidad, secretos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generar .env efímero (secretos aleatorios solo para esta ejecución)
+        run: |
+          python3 - <<'EOF' > .env
+          import base64, secrets
+          for k in ["POSTGRES_PASSWORD", "CORE_API_KEY", "DOCS_API_KEY", "MCP_TOKEN"]:
+              print(f"{k}={secrets.token_hex(24)}")
+          print("TOTP_SECRET=" + base64.b32encode(secrets.token_bytes(20)).decode().rstrip("="))
+          EOF
+          mkdir -p logs && chmod 777 logs
+
+      - name: Construir y levantar el stack
+        run: docker compose up -d --build --wait --wait-timeout 300
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pruebas de integración
+        working-directory: tests
+        run: |
+          pip install -r requirements.txt
+          set -a; . ../.env; set +a
+          pytest -m integracion -v --junitxml=../resultados-pruebas.xml
+
+      - name: Logs si algo falló
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+
+      - name: Escanear imágenes (vulnerabilidades críticas con parche disponible)
+        # v0.35.0 es la única versión segura tras el ataque de cadena de suministro de marzo 2026
+        # (CVE-2026-33634). Lección: fijar acciones de terceros a versiones inmutables o SHA.
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: image
+          image-ref: core-api:local
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: image
+          image-ref: core-docs:local
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+      - uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: image
+          image-ref: core-mcp:local
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+
+      - name: Guardar resultados de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-pruebas
+          path: resultados-pruebas.xml
+
+      - name: Apagar
+        if: always()
+        run: docker compose down -v

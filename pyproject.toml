@@ -1,0 +1,15 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+
+[tool.ruff.lint]
+# Errores reales + reglas de seguridad (bandit) sin volver el lint inmanejable
+select = ["E9", "F", "S"]
+ignore = [
+  "S104",  # escuchar en 0.0.0.0 es lo normal dentro de un contenedor
+  "S608",  # el SQL usa parámetros %s; las f-strings solo arman nombres de columnas fijos
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+"mcp/test_mcp.py" = ["S"]

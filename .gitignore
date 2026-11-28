@@ -1,0 +1,31 @@
+# Secretos y datos locales: nunca al repositorio
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+logs/
+*.log
+docker-compose.respaldo*.yml
+# QR de enrolamiento TOTP (contienen el secreto)
+qr_*.png
+totp_qr.png
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Bicep / Azure
+infra/**/*.json
+!infra/**/*.parameters.json
+.azure/
+
+# Editor / SO
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
