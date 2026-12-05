@@ -46,7 +46,7 @@ jobs:
       entorno: ${{ steps.c.outputs.entorno }}
       tag: ${{ steps.c.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: c
         env:
           RAMA: ${{ github.ref_name }}
@@ -75,7 +75,7 @@ jobs:
     env:
       TAG: ${{ needs.contexto.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -114,7 +114,7 @@ jobs:
       ENTORNO: ${{ needs.contexto.outputs.entorno }}
       TAG: ${{ needs.contexto.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
