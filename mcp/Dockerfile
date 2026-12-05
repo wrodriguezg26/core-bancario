@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 WORKDIR /app
 ENV PIP_NO_CACHE_DIR=1 HF_HOME=/app/hf ANONYMIZED_TELEMETRY=False PYTHONUNBUFFERED=1
 COPY requirements.txt .
