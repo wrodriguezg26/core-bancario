@@ -1,3 +1,3 @@
-fastapi==0.165.*
-uvicorn[standard]==0.55.*
-psycopg[binary]==3.2.*
+fastapi==0.168.*
+uvicorn[standard]==0.58.*
+psycopg[binary]==3.3.*
